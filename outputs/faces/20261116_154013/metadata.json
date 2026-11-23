@@ -1,0 +1,30 @@
+{
+  "name": "Yaleena",
+  "age_range": "18-24",
+  "size": "S-M",
+  "height": "tall",
+  "shape": "athletic",
+  "skin": "fair",
+  "eye_color": "dark brown",
+  "hair_color": "dark brown",
+  "hairstyle": "Silky straight open hair with volume",
+  "vibe": "confident",
+  "face_id": "20261116_154013",
+  "approval": "pending",
+  "body_description": "average build: medium shoulder width, a natural neck, softly visible collarbones, a face of average fullness; height: tall, about 5'8\" or taller; an athletic silhouette: defined shoulders, a lean waist, toned arms",
+  "updated_at": "2026-11-23T13:33:32Z",
+  "face_edits": [
+    {
+      "at": "2026-11-23T12:35:53Z",
+      "prompt": "Create a realistic Pakistani fashion model face by blending the three references: take the eyes and brows from reference 1, nose and cheekbones from reference 2, and jawline and lips from reference 3. Merge their bone structure into one distinct, natural woman without copying anyone.\n\nGive her fair skin with a warm neutral to faintly golden undertone, matte-natural skin texture (no glossy or waxy AI shine), visible fine pores, subtle facial asymmetry, and faint under-eye creases. Lively, focused dark brown eyes looking straight into the lens with a calm, confident gaze and a relaxed, softly closed resting mouth\u2014no forced smirk. Dark brown silky straight hair with natural root volume, individual strands, and a few fine flyaways. Minimal skin-like makeup, natural lip texture, soft flat daylight, raw unretouched 85mm casting photograph."
+    },
+    {
+      "at": "2026-11-23T13:26:53Z",
+      "prompt": "Create a realistic Pakistani fashion model face by blending the three references: take the eyes and brows from reference 1, nose and cheekbones from reference 2, and jawline and lips from reference 3. Merge their bone structure into one distinct, natural woman without copying anyone.\n\nGive her fair skin with a warm neutral to faintly golden undertone, matte-natural skin texture (no glossy or waxy AI shine), visible fine pores, subtle facial asymmetry, and faint under-eye creases. Lively, focused dark brown eyes looking straight into the lens with a calm, confident gaze and a relaxed, softly closed resting mouth - no forced smirk. Dark brown silky straight hair with natural root volume, individual strands, and a few fine flyaways. Minimal skin-like makeup, natural lip texture, soft flat daylight, raw unretouched 85mm casting photograph."
+    },
+    {
+      "at": "2026-11-23T13:33:32Z",
+      "prompt": "Blend an unretouched Pakistani woman's face from the three references: eyes and brows from reference 1, nose and cheekbones from reference 2, jawline and lips from reference 3. Do not copy anyone.\n\nEliminate all AI polish: fair skin with a warm golden-neutral undertone, completely bare with zero makeup and zero skin smoothing. Show real camera micro-texture: slightly uneven skin tone, faint natural under-eye shadows, subtle redness around the nostrils, visible pores, a tiny faint mole on one cheek, natural neck lines, and slightly irregular natural brow hairs. Bare lips with natural crease texture, completely neutral resting expression\u2014no smile. Dark brown eyes with a natural, unposed gaze and a very slight head tilt to break rigid symmetry. Natural dark brown straight hair with stray flyaways. Directional side window light for real shadow depth, raw unedited 50mm DSLR agency polaroid, subtle ISO grain."
+    }
+  ]
+}

@@ -55,6 +55,20 @@ API_URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = "google/gemini-3.1-flash-image-preview"
 ASPECT_RATIO = "5:4"
 IMAGE_SIZE = "4K"
+# Face and character-sheet images are made by Seedream 4.5 through OpenRouter's Image API.
+# MODEL and IMAGE_SIZE above stay on Gemini for the dress, pose and mannequin scripts.
+IMAGE_MODEL = os.environ.get("FACE_IMAGE_MODEL", "bytedance-seed/seedream-4.5")
+IMAGES_URL = os.environ.get("OPENROUTER_IMAGES_URL", "https://openrouter.ai/api/v1/images")
+IMAGE_RESOLUTION = "4K"
+COMMON_ASPECTS = ("1:1", "3:4", "4:3", "4:5", "5:4", "2:3", "3:2", "9:16", "16:9")
+# Used only when OpenRouter's model list cannot be loaded. Values are from the Seedream 4.5 docs.
+FALLBACK_MODELS = [{
+    "id": "bytedance-seed/seedream-4.5", "name": "Seedream 4.5",
+    "resolutions": ["1K", "2K", "4K"],
+    "aspects": ["1:1", "1:2", "2:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9",
+                "9:19.5", "19.5:9", "9:20", "20:9", "9:21", "21:9", "auto"],
+    "references": True, "max_refs": 14,
+}]
 ADULT_AGE_RANGES = ("18-24", "25-40")
 ANALYSIS_MODEL = os.environ.get("FACE_ANALYSIS_MODEL", "google/gemini-2.5-flash")
 SKIN_TONES = {
@@ -327,40 +341,196 @@ def color_swatches(sources: list[Path], folder: Path) -> list[Path]:
     return paths
 
 
-def generate(prompt: str, destination: Path) -> None:
-    """Text-only request. No reference photo goes to the image model."""
+_catalog_cache: dict = {"at": 0.0, "models": [], "source": ""}
+_price_cache: dict = {}
+_last_cost: dict = {"usd": None}
+_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:-]*$")
+
+
+def _models_url() -> str:
+    return IMAGES_URL.rstrip("/") + "/models"
+
+
+def _parse_image_model(item: dict) -> dict | None:
+    if not item.get("id"):
+        return None
+    arch = item.get("architecture") or {}
+    if "image" not in (arch.get("output_modalities") or ["image"]):
+        return None
+    params = item.get("supported_parameters") or {}
+
+    def enum(key: str) -> list[str]:
+        descriptor = params.get(key)
+        if isinstance(descriptor, dict) and descriptor.get("type") == "enum":
+            return [str(v) for v in descriptor.get("values", [])]
+        return []
+
+    refs = params.get("input_references")
+    max_refs = refs.get("max") if isinstance(refs, dict) and refs.get("type") == "range" else None
+    return {
+        "id": item["id"],
+        "name": item.get("name") or item["id"],
+        "resolutions": enum("resolution"),                      # empty: the model has no resolution setting
+        "aspects": enum("aspect_ratio") or list(COMMON_ASPECTS),  # providers clamp to what they support
+        "references": "image" in (arch.get("input_modalities") or []),
+        "max_refs": max_refs,
+    }
+
+
+def image_models(refresh: bool = False) -> tuple[list[dict], str]:
+    """Image models from OpenRouter's discovery API, cached for 10 minutes. Falls back to Seedream 4.5."""
+    now = time.time()
+    if not refresh and _catalog_cache["models"] and now - _catalog_cache["at"] < 600:
+        return _catalog_cache["models"], _catalog_cache["source"]
+    try:
+        response = requests.get(_models_url(), timeout=20)
+        response.raise_for_status()
+        models = [m for m in (_parse_image_model(i) for i in response.json().get("data", [])) if m]
+        if not models:
+            raise ValueError("the list was empty")
+        models.sort(key=lambda m: (m["id"] != IMAGE_MODEL, m["name"].lower()))
+        _catalog_cache.update({"at": now, "models": models, "source": "openrouter"})
+    except Exception as exc:
+        print(f"Could not load the image model list: {exc}", flush=True)
+        _catalog_cache.update({"at": now - 540, "models": FALLBACK_MODELS, "source": "fallback"})  # retry in ~1 min
+    return _catalog_cache["models"], _catalog_cache["source"]
+
+
+def resolve_image_options(model: str | None = None, resolution: str | None = None, aspect: str | None = None,
+                          default_aspect: str = ASPECT_RATIO, default_resolution: str = IMAGE_RESOLUTION) -> dict:
+    """Check a model, resolution and aspect ratio against what the model supports. Fills in defaults."""
+    models, source = image_models()
+    model = (model or IMAGE_MODEL).strip()
+    info = next((m for m in models if m["id"] == model), None)
+    if info is None and source == "fallback" and _MODEL_ID.match(model):
+        info = {"id": model, "name": model, "resolutions": [], "aspects": list(COMMON_ASPECTS),
+                "references": True, "max_refs": None}
+    if info is None:
+        raise ValueError(f"Unknown image model {model!r}. Use Refresh model list in Image settings.")
+    chosen_res = (resolution or "").strip() or None
+    if info["resolutions"]:
+        if chosen_res is None:
+            chosen_res = default_resolution if default_resolution in info["resolutions"] else info["resolutions"][-1]
+        if chosen_res not in info["resolutions"]:
+            raise ValueError(f"{info['name']} supports these resolutions: {', '.join(info['resolutions'])}.")
+    else:
+        chosen_res = None
+    asked = (aspect or "").strip()
+    chosen_aspect = asked or default_aspect
+    if chosen_aspect not in info["aspects"]:
+        if asked:
+            raise ValueError(f"{info['name']} supports these aspect ratios: {', '.join(info['aspects'])}.")
+        chosen_aspect = info["aspects"][0]
+    return {"model": model, "resolution": chosen_res, "aspect": chosen_aspect, "info": info}
+
+
+def price_hint(model: str, resolution: str = "") -> str:
+    """'from $0.04 per image' from OpenRouter's per-endpoint pricing. Empty if unavailable."""
+    if not _MODEL_ID.match(model or ""):
+        return ""
+    key = (model, resolution)
+    cached = _price_cache.get(key)
+    if cached and time.time() - cached[0] < 3600:
+        return cached[1]
+    hint = ""
+    try:
+        response = requests.get(f"{_models_url()}/{model}/endpoints", timeout=15)
+        response.raise_for_status()
+        costs = []
+        for endpoint in response.json().get("endpoints", []):
+            for line in endpoint.get("pricing") or []:
+                if line.get("billable") != "output_image" or line.get("cost_usd") is None:
+                    continue
+                variant = str(line.get("variant") or "").lower()
+                if variant and resolution and variant != resolution.lower():
+                    continue
+                costs.append((float(line["cost_usd"]), line.get("unit") or "image"))
+        if costs:
+            cost, unit = min(costs)
+            hint = f"from ${cost:.3g} per {'megapixel' if unit == 'megapixel' else 'image'}"
+    except Exception:
+        hint = ""
+    _price_cache[key] = (time.time(), hint)
+    return hint
+
+
+def last_cost() -> float | None:
+    return _last_cost["usd"]
+
+
+def pop_last_cost() -> float | None:
+    value, _last_cost["usd"] = _last_cost["usd"], None
+    return value
+
+
+def to_png_bytes(raw: bytes) -> bytes:
+    """Seedream may return JPEG. Store real PNG files so every .png in the library is a PNG."""
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return raw
+    buffer = io.BytesIO()
+    Image.open(io.BytesIO(raw)).convert("RGB").save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def generate_image_bytes(prompt: str, aspect_ratio: str | None = ASPECT_RATIO,
+                         resolution: str | None = IMAGE_RESOLUTION, references: list[dict] | None = None,
+                         model: str | None = None) -> bytes:
+    """One image from OpenRouter's Image API. references: image_url parts. None omits a setting."""
     if not OPENROUTER_API_KEY:
         raise RuntimeError("Set OPENROUTER_API_KEY in .env or the environment.")
+    model = model or IMAGE_MODEL
+    body: dict = {"model": model, "prompt": prompt, "n": 1}
+    if aspect_ratio:
+        body["aspect_ratio"] = aspect_ratio
+    if resolution:
+        body["resolution"] = resolution
+    if references:
+        info = next((m for m in image_models()[0] if m["id"] == model), None)
+        if info and not info["references"]:
+            raise ValueError(f"{info['name']} cannot take reference images. Pick another model for this step.")
+        body["input_references"] = references[: (info or {}).get("max_refs") or 14]
     last = ""
-    for attempt in range(1, 4):
+    for attempt in range(1, 5):
         try:
             response = requests.post(
-                API_URL,
+                IMAGES_URL,
                 headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"},
-                json={
-                    "model": MODEL,
-                    "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
-                    "modalities": ["image", "text"],
-                    "image_config": {"aspect_ratio": ASPECT_RATIO, "image_size": IMAGE_SIZE},
-                },
-                timeout=600,
+                json=body,
+                timeout=900,
             )
-            if response.ok:
-                result = response.json()
-                try:
-                    data_url = result["choices"][0]["message"]["images"][0]["image_url"]["url"]
-                    destination.write_bytes(base64.b64decode(data_url.split(",", 1)[1]))
-                    return
-                except (KeyError, IndexError, TypeError, ValueError):
-                    last = "No image in the response.\n" + json.dumps(result, indent=2)[:4000]
-            else:
-                last = f"OpenRouter returned {response.status_code}:\n{response.text[:4000]}"
-                if response.status_code in (401, 402, 403):
-                    break
         except requests.RequestException as exc:
             last = f"Network error: {exc}"
+            time.sleep(4 * attempt)
+            continue
+        if response.ok:
+            try:
+                payload = response.json()
+                item = payload["data"][0]
+                if item.get("b64_json"):
+                    raw = base64.b64decode(item["b64_json"])
+                else:
+                    raw = requests.get(item["url"], timeout=120).content
+                cost = (payload.get("usage") or {}).get("cost")
+                _last_cost["usd"] = cost
+                if cost is not None:
+                    print(f"Image cost: ${cost}", flush=True)
+                return raw
+            except (KeyError, IndexError, TypeError, ValueError, requests.RequestException):
+                last = "No image in the response.\n" + response.text[:4000]
+        else:
+            last = f"OpenRouter returned {response.status_code}:\n{response.text[:4000]}"
+            if response.status_code == 413:
+                last += "\nThe request was too large: use fewer or smaller reference images."
+            if response.status_code in (400, 401, 402, 403, 404, 413):  # retrying cannot fix these
+                break
         time.sleep(4 * attempt)
     raise RuntimeError(last)
+
+
+def generate(prompt: str, destination: Path, *, model: str | None = None,
+             resolution: str | None = IMAGE_RESOLUTION, aspect: str | None = ASPECT_RATIO) -> None:
+    """Text-only request. No reference photo goes to the image model."""
+    destination.write_bytes(to_png_bytes(generate_image_bytes(prompt, aspect, resolution, None, model)))
 
 
 def write_provenance(path: Path, face_id: str, sources: list[Path], prompt: str, note: str,
@@ -368,10 +538,10 @@ def write_provenance(path: Path, face_id: str, sources: list[Path], prompt: str,
     lines = [
         f"face_id: {face_id}",
         f"created_at: {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
-        f"image_model: {MODEL}",
+        f"image_model: {meta.get('image_model', IMAGE_MODEL)}",
+        f"image_resolution: {meta.get('image_resolution', IMAGE_RESOLUTION)}",
+        f"aspect_ratio: {meta.get('aspect_ratio', ASPECT_RATIO)}",
         f"trait_model: {ANALYSIS_MODEL}",
-        f"aspect_ratio: {ASPECT_RATIO}",
-        f"image_size: {IMAGE_SIZE}",
         f"age_range: {meta['age_range']}",
         f"size: {meta['size']}",
         f"skin: {meta['skin']}",
@@ -412,7 +582,8 @@ def _safe_name(source: Path, index: int) -> str:
 def create_face(sources: list[Path], note: str, age_range: str, hair_color: str,
                 hairstyle: str, size: str, skin: str = "fair", *, name: str = "",
                 height: str = "average", shape: str = "straight", eye_color: str = "dark brown",
-                vibe: str = "confident") -> tuple[Path, Path, str]:
+                vibe: str = "confident", image_model: str | None = None, resolution: str | None = None,
+                aspect: str | None = None) -> tuple[Path, Path, str]:
     if age_range not in ADULT_AGE_RANGES:
         raise ValueError(f"Age must be one of {', '.join(ADULT_AGE_RANGES)}.")
     if size not in SIZES:
@@ -424,6 +595,7 @@ def create_face(sources: list[Path], note: str, age_range: str, hair_color: str,
         if value not in allowed:
             raise ValueError(f"{label} must be one of {', '.join(allowed)}.")
     name = name.strip()[:60]
+    opts = resolve_image_options(image_model, resolution, aspect)
     note, hair_color, hairstyle = note.strip(), hair_color.strip(), hairstyle.strip()
     if not note:
         raise ValueError("Enter a source note for these reference photos.")
@@ -436,6 +608,10 @@ def create_face(sources: list[Path], note: str, age_range: str, hair_color: str,
 
     face_id = datetime.now().strftime("%Y%m%d_%H%M%S")
     folder = PROJECT_ROOT / "outputs" / "faces" / face_id
+    while folder.exists():  # ids are timestamps: never reuse one if two faces start in the same second
+        time.sleep(1)
+        face_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        folder = PROJECT_ROOT / "outputs" / "faces" / face_id
     source_dir = folder / "sources"
     source_dir.mkdir(parents=True, exist_ok=True)
     kept: list[Path] = []
@@ -459,7 +635,7 @@ def create_face(sources: list[Path], note: str, age_range: str, hair_color: str,
                          eye_color=eye_color, vibe=vibe, body=body)
     image_path = folder / "face.png"
     print("Generating a new face.", flush=True)
-    generate(prompt, image_path)
+    generate(prompt, image_path, model=opts["model"], resolution=opts["resolution"], aspect=opts["aspect"])
 
     meta = {
         "face_id": face_id, "age_range": age_range, "size": size, "skin": skin,
@@ -467,6 +643,8 @@ def create_face(sources: list[Path], note: str, age_range: str, hair_color: str,
         "trait_origin": origin, "name": name, "height": height, "shape": shape,
         "eye_color": eye_color, "vibe": vibe, "reference_body": reference_body,
         "body_description": body, "image": "face.png", "approval": "pending",
+        "image_model": opts["model"], "image_resolution": opts["resolution"] or "model default",
+        "aspect_ratio": opts["aspect"],
     }
     (folder / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     notes_path = folder / "provenance.txt"

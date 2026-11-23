@@ -26,32 +26,27 @@ Run from the repository root:
 """
 
 import argparse
-import base64
 import json
 import os
 import random
 import re
 import shutil
 import threading
-import time
 import webbrowser
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-import requests
 from PIL import Image, ImageOps
 
 from generate_face import (
     ADULT_AGE_RANGES,
-    API_URL,
     ASPECT_RATIO,
     EYE_COLORS,
     HAIR_COLORS,
     HEIGHTS,
-    IMAGE_SIZE,
-    MODEL,
+    IMAGE_MODEL,
     OPENROUTER_API_KEY,
     PROJECT_ROOT,
     SHAPES,
@@ -70,13 +65,20 @@ from generate_face import (
     describe_traits,
     face_prompt,
     file_sha256,
+    generate_image_bytes,
+    image_models,
     image_part,
+    last_cost,
+    pop_last_cost,
+    price_hint,
+    resolve_image_options,
+    to_png_bytes,
 )
 from generate_poses import POSES, POSE_BY_ID
+from prompt_refiner import default_refiner, refine_prompt, refiner_models
 
 FACES_DIR = PROJECT_ROOT / "outputs" / "faces"
-SHEET_SIZE = "2K"
-CUSTOM_ASPECTS = ("3:4", "4:5", "9:16", "1:1", "16:9")
+SHEET_SIZE = "4K"
 DEFAULT_OUTFIT = "a plain white skin-tight athletic vest top, plain white full-length skin-tight athletic tights, and plain white low sneakers"
 MAX_RETRIES = 4
 
@@ -165,38 +167,11 @@ def _reference_jpeg(src: Path, dest: Path, max_side: int = 1536) -> Path:
     return dest
 
 
-def _post_image(content: list[dict], aspect: str, size: str) -> bytes:
-    if not OPENROUTER_API_KEY:
-        raise RuntimeError("Set OPENROUTER_API_KEY in .env or the environment.")
-    last = ""
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            response = requests.post(
-                API_URL,
-                headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"},
-                json={
-                    "model": MODEL,
-                    "messages": [{"role": "user", "content": content}],
-                    "modalities": ["image", "text"],
-                    "image_config": {"aspect_ratio": aspect, "image_size": size},
-                },
-                timeout=600,
-            )
-            if response.ok:
-                data = response.json()
-                try:
-                    url = data["choices"][0]["message"]["images"][0]["image_url"]["url"]
-                    return base64.b64decode(url.split(",", 1)[1])
-                except (KeyError, IndexError, TypeError, ValueError):
-                    last = "No image in the response: " + json.dumps(data)[:3000]
-            else:
-                last = f"OpenRouter returned {response.status_code}: {response.text[:3000]}"
-                if response.status_code in (401, 402, 403):
-                    break
-        except requests.RequestException as exc:
-            last = f"Network error: {exc}"
-        time.sleep(4 * attempt)
-    raise RuntimeError(last)
+def _post_image(content: list[dict], aspect: str | None, size: str | None, model: str | None = None) -> bytes:
+    """Seedream 4.5 through the Image API. Text parts become the prompt, image parts the references."""
+    prompt = "\n\n".join(part["text"] for part in content if part.get("type") == "text")
+    references = [part for part in content if part.get("type") == "image_url"]
+    return to_png_bytes(generate_image_bytes(prompt, aspect, size, references, model=model))
 
 
 # --------------------------------------------------------------------------
@@ -235,10 +210,12 @@ When her face is visible, keep the look of the face photograph: confident and po
 """.strip()
 
 
-def render_view(char_id: str, view_id: str, outfit: str = "") -> Path:
+def render_view(char_id: str, view_id: str, outfit: str = "", *, model: str | None = None,
+                resolution: str | None = None, aspect: str | None = None) -> Path:
     pose = POSE_BY_ID.get(view_id)
     if pose is None:
         raise ValueError("Unknown view.")
+    opts = resolve_image_options(model, resolution, aspect, default_aspect=pose["aspect"], default_resolution=SHEET_SIZE)
     folder = _folder(char_id)
     meta = _meta(folder)
     anchor = folder / "sheet" / f"{POSES[0]['id']}.png"
@@ -254,21 +231,36 @@ def render_view(char_id: str, view_id: str, outfit: str = "") -> Path:
         content.append({"type": "text", "text": "Image 2 is the same woman full length. Match her outfit, body, hair and face."})
         content.append(image_part(_reference_jpeg(anchor, cache / "anchor_ref.jpg")))
     content.append({"type": "text", "text": view_prompt(pose, meta, outfit.strip() or DEFAULT_OUTFIT, not is_front)})
-    data = _post_image(content, pose["aspect"], SHEET_SIZE)
+    data = _post_image(content, opts["aspect"], opts["resolution"], opts["model"])
     destination = folder / "sheet" / f"{view_id}.png"
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(data)
+    with (destination.parent / "log.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"view": view_id, "model": opts["model"], "resolution": opts["resolution"],
+                             "aspect": opts["aspect"], "cost": last_cost(), "created_at": _now()}) + "\n")
     return destination
 
 
-def render_custom(char_id: str, prompt: str, aspect: str) -> Path:
+def _refine(prompt: str, kind: str, image_model: str, context: str, refiner: str | None, info: dict) -> str:
+    """Rewrite the prompt for the image model. If the helper fails, the original prompt is used."""
+    try:
+        result = refine_prompt(prompt, kind, image_model, context, refiner)
+    except Exception as exc:
+        info["refine_error"] = str(exc)
+        return prompt
+    info.update(refined_prompt=result["text"], refiner=result["model"], refine_cost=result["cost"])
+    return result["text"]
+
+
+def render_custom(char_id: str, prompt: str, aspect: str, *, model: str | None = None,
+                  resolution: str | None = None, refine: bool = False, refiner: str | None = None,
+                  info: dict | None = None) -> Path:
     prompt = prompt.strip()
     if not prompt:
         raise ValueError("Describe the image you want.")
     if len(prompt) > 1500:
         raise ValueError("Keep the prompt under 1500 characters.")
-    if aspect not in CUSTOM_ASPECTS:
-        raise ValueError(f"Aspect ratio must be one of {', '.join(CUSTOM_ASPECTS)}.")
+    opts = resolve_image_options(model, resolution, aspect or None, default_aspect="3:4", default_resolution=SHEET_SIZE)
     folder = _folder(char_id)
     meta = _meta(folder)
     anchor = folder / "sheet" / f"{POSES[0]['id']}.png"
@@ -281,6 +273,9 @@ def render_custom(char_id: str, prompt: str, aspect: str) -> Path:
         content.append({"type": "text", "text": "Image 2 is the same woman full length. Keep her body, build and proportions."})
         content.append(image_part(_reference_jpeg(anchor, cache / "anchor_ref.jpg")))
     body = character_text(meta)
+    original = prompt
+    if refine:
+        prompt = _refine(prompt, "custom", opts["model"], body, refiner, info if info is not None else {})
     text = f"""
 Photograph the same adult woman shown in the attached images. Keep her exact face, skin tone, hair and body proportions. Do not invent a different person.
 
@@ -291,16 +286,18 @@ Requested image: {prompt}
 A real photograph: real skin texture, real fabric, natural light falloff, the confident presence of a professional fashion model unless the request says otherwise. One person unless the request says otherwise. No text, logo, or watermark.
 """.strip()
     content.append({"type": "text", "text": text})
-    data = _post_image(content, aspect, SHEET_SIZE)
+    data = _post_image(content, opts["aspect"], opts["resolution"], opts["model"])
     extras = folder / "extras"
     extras.mkdir(parents=True, exist_ok=True)
-    slug = re.sub(r"[^a-z0-9]+", "-", prompt.lower()).strip("-")[:40] or "image"
+    slug = re.sub(r"[^a-z0-9]+", "-", original.lower()).strip("-")[:40] or "image"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     destination = extras / f"{stamp}_{slug}.png"
     destination.write_bytes(data)
     with (extras / "prompts.jsonl").open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({
-            "file": destination.name, "prompt": prompt, "aspect": aspect,
+            "file": destination.name, "model": opts["model"], "resolution": opts["resolution"], "prompt": original,
+            "refined_prompt": prompt if prompt != original else "",
+            "aspect": opts["aspect"], "cost": last_cost(),
             "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }) + "\n")
     return destination
@@ -402,7 +399,9 @@ def _resolved_details(meta: dict) -> dict:
     }
 
 
-def edit_face(char_id: str, prompt: str, sources: list[Path] | None = None, mode: str = "rebuild") -> Path:
+def edit_face(char_id: str, prompt: str, sources: list[Path] | None = None, mode: str = "rebuild", *,
+              model: str | None = None, resolution: str | None = None, aspect: str | None = None,
+              refine: bool = False, refiner: str | None = None, info: dict | None = None) -> Path:
     """Make a candidate edit of the face. The face itself changes only on accept.
 
     mode "rebuild": a new photograph written from the latest saved details, her current
@@ -419,12 +418,16 @@ def edit_face(char_id: str, prompt: str, sources: list[Path] | None = None, mode
         raise ValueError("Keep the prompt under 1000 characters.")
     if mode not in ("rebuild", "tweak"):
         raise ValueError("Edit mode must be rebuild or tweak.")
+    opts = resolve_image_options(model, resolution, aspect, default_aspect=ASPECT_RATIO)
     sources = sources or []
     if sources and not 3 <= len(sources) <= 6:
         raise ValueError("Use 3 to 6 reference photos, or none.")
     folder = _folder(char_id)
     meta = _meta(folder)
     details = _resolved_details(meta)
+    original = prompt
+    if refine:
+        prompt = _refine(prompt, "face_edit", opts["model"], character_text(meta), refiner, info if info is not None else {})
     cache = folder / ".cache"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     rng = random.SystemRandom()
@@ -450,7 +453,7 @@ def edit_face(char_id: str, prompt: str, sources: list[Path] | None = None, mode
 
     # exact feature assignments from the prompt, e.g. "eyes from reference 1"
     by_ref = dict(readable)
-    assignments = {k: n for k, n in parse_assignments(prompt).items() if n in by_ref and k in by_ref[n]}
+    assignments = {k: n for k, n in parse_assignments(original).items() if n in by_ref and k in by_ref[n]}
     assigned = {k: by_ref[n][k] for k, n in assignments.items()}
     assigned_text = "; ".join(f"{k.replace('_', ' ')}: {v} (from reference {assignments[k]})" for k, v in assigned.items())
 
@@ -506,20 +509,23 @@ Director's request: {prompt}
             image_part(_reference_jpeg(folder / "face.png", cache / "face_ref.jpg")),
             {"type": "text", "text": text},
         ]
-    data = _post_image(content, ASPECT_RATIO, IMAGE_SIZE)
+    data = _post_image(content, opts["aspect"], opts["resolution"], opts["model"])
     edits = folder / "face_edits"
     edits.mkdir(parents=True, exist_ok=True)
-    slug = re.sub(r"[^a-z0-9]+", "-", prompt.lower()).strip("-")[:40] or "edit"
+    slug = re.sub(r"[^a-z0-9]+", "-", original.lower()).strip("-")[:40] or "edit"
     destination = edits / f"{stamp}_{slug}.png"
     destination.write_bytes(data)
     with (edits / "prompts.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"file": destination.name, "prompt": prompt, "mode": mode,
+        fh.write(json.dumps({"file": destination.name, "model": opts["model"], "resolution": opts["resolution"],
+                             "aspect": opts["aspect"], "cost": last_cost(), "prompt": original,
+                             "refined_prompt": prompt if prompt != original else "", "mode": mode,
                              "assigned": assigned_text, "references": refs_log, "created_at": _now()}) + "\n")
     _log(folder, (
-        f"face edit candidate {destination.name} made in {mode} mode"
+        f"face edit candidate {destination.name} made in {mode} mode with {opts['model']}"
         + (f" with {len(sources)} reference photos kept in {refs_log}. Only written feature notes went to the image model" if refs_log else "")
         + (f". Feature assignments: {assigned_text}" if assigned_text else "")
-        + f". Prompt: {prompt}"
+        + f". Prompt: {original}"
+        + (f". Rewritten for the image model: {prompt}" if prompt != original else "")
     ))
     return destination
 
@@ -588,7 +594,6 @@ def _page() -> str:
         .replace("<!-- eyes -->", _options(EYE_COLORS, "dark brown"))
         .replace("<!-- hair_colors -->", _options(HAIR_COLORS, "black"))
         .replace("<!-- vibes -->", _options(VIBES, "confident"))
-        .replace("<!-- aspects -->", _options(CUSTOM_ASPECTS, "3:4"))
         .replace("__VIEWS__", views)
         .replace("__OUTFIT__", DEFAULT_OUTFIT)
     )
@@ -635,6 +640,12 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     figure { margin: 0; background: #fff; border-radius: 12px; padding: 8px; }
     figure img { width: 100%; border-radius: 8px; display: block; }
     figcaption { font-size: 0.78rem; margin-top: 6px; color: #4d4a46; }
+    .panel { background: #fff; border: 1px solid #e6e3de; border-radius: 12px; padding: 2px 16px 14px; margin-bottom: 20px; }
+    .hint { font-size: 0.85rem; color: #6b6762; margin: 10px 0 4px; }
+    .linkbtn { border: 0; background: none; padding: 0; font: inherit; font-size: 0.85rem; color: #1a1a1a; text-decoration: underline; cursor: pointer; }
+    .acts2 { margin-top: 10px; }
+    .ghost { border: 1px solid #d6d3ce; background: #fff; border-radius: 8px; padding: 6px 12px; font: inherit; font-size: 0.85rem; cursor: pointer; margin-right: 8px; }
+    .ghost:disabled { opacity: 0.45; cursor: default; }
     .acts { display: flex; gap: 6px; margin-top: 6px; }
     .acts button { flex: 1; border: 1px solid #d6d3ce; background: #fff; border-radius: 8px; padding: 6px; font: inherit; font-size: 0.78rem; cursor: pointer; }
     input[type="file"] { display: none; }
@@ -645,6 +656,17 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 <main>
   <h1>Character studio</h1>
   <p class="lead">Build a fashion model as a complete character: a casting face, then the full character sheet, then any new image you want of her.</p>
+  <div class="panel">
+    <div class="row">
+      <div><label for="imgModel">Image model</label><select id="imgModel"></select></div>
+      <div><label for="imgRes">Resolution</label><select id="imgRes"></select></div>
+      <div><label for="faceAspect">Face aspect ratio</label><select id="faceAspect"></select></div>
+      <div><label for="sheetAspect">Sheet view aspect ratio</label><select id="sheetAspect"></select></div>
+      <div><label for="refiner">Prompt refiner</label><select id="refiner"></select></div>
+    </div>
+    <p class="hint" id="modelHint"></p>
+    <button type="button" id="refreshModels" class="linkbtn">Refresh model list</button>
+  </div>
   <div class="tabs">
     <button type="button" id="tabNew" class="on">New character</button>
     <button type="button" id="tabExisting">Existing character</button>
@@ -719,6 +741,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     </div>
     <input id="editFiles" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple>
     <div class="previews" id="editPreviews"></div>
+    <div class="acts2"><button type="button" class="ghost" id="refineFaceEdit">Refine with AI</button><button type="button" class="ghost" id="undoFaceEdit" hidden>Undo</button></div>
+    <p class="hint" id="usedFaceEdit"></p>
     <button class="primary" id="goFaceEdit" type="button">Generate edited face</button>
 
     <h2>Character sheet</h2>
@@ -728,8 +752,10 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
     <h2>New image from a prompt</h2>
     <textarea id="customPrompt" placeholder="e.g. Full-length photo walking toward the camera in an emerald silk kurta, soft window light"></textarea>
+    <div class="acts2"><button type="button" class="ghost" id="refineCustom">Refine with AI</button><button type="button" class="ghost" id="undoCustom" hidden>Undo</button></div>
+    <p class="hint" id="usedCustom"></p>
     <div class="row">
-      <div><label for="aspect">Aspect ratio</label><select id="aspect"><!-- aspects --></select></div>
+      <div><label for="aspect">Custom image aspect ratio</label><select id="aspect"></select></div>
     </div>
     <button class="primary" id="goCustom" type="button">Generate image</button>
   </section>
@@ -887,16 +913,96 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     }
   }
 
-  function busy(on) { for (const id of ["goNew", "goViews", "goCustom", "goMeta", "goFaceEdit"]) $(id).disabled = on; }
+  function busy(on) { for (const id of ["goNew", "goViews", "goCustom", "goMeta", "goFaceEdit", "refineFaceEdit", "refineCustom"]) $(id).disabled = on; }
 
   async function runViews(id, ids, outfit) {
+    let total = 0;
     for (const viewId of ids) {
       const label = VIEWS.find((v) => v.id === viewId).label;
       $("status").textContent = "Generating: " + label + ". This can take a minute.";
-      await post("/api/character/view", { id, view: viewId, outfit });
+      const result = await post("/api/character/view", { id, view: viewId, outfit, ...imageOpts() });
+      total += result.cost || 0;
       await loadCharacters(id);
     }
+    return total;
   }
+
+  // ---- image model, resolution and aspect ratio
+  let modelList = [];
+  let modelSource = "";
+  const PREFERRED = { res: "4K", face: "5:4", sheet: "3:4", custom: "3:4" };
+  const money = (value) => (typeof value === "number" && value > 0 ? " Cost: $" + (value < 0.01 ? value.toFixed(5) : value.toFixed(3)) + "." : "");
+  function imageOpts() {
+    return { model: $("imgModel").value, resolution: $("imgRes").value, face_aspect: $("faceAspect").value, sheet_aspect: $("sheetAspect").value };
+  }
+  function fillSelect(el, values, preferred) {
+    const keep = el.value;
+    el.innerHTML = "";
+    if (!values.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = "Model default";
+      el.append(option);
+      return;
+    }
+    for (const value of values) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = value;
+      el.append(option);
+    }
+    el.value = values.includes(keep) ? keep : values.includes(preferred) ? preferred : values[0];
+  }
+  function currentModel() { return modelList.find((m) => m.id === $("imgModel").value) || null; }
+  async function updateHint() {
+    const model = currentModel();
+    if (!model) return;
+    let text = model.references ? "Accepts reference images." : "Text only: it cannot be used for sheet views, face tweaks or custom images.";
+    if (modelSource === "fallback") text += " The model list could not be loaded, so only the default model is shown.";
+    $("modelHint").textContent = text;
+    try {
+      const response = await fetch("/api/image-model-price?model=" + encodeURIComponent(model.id) + "&resolution=" + encodeURIComponent($("imgRes").value));
+      const payload = await response.json();
+      if (payload.hint && currentModel() === model) $("modelHint").textContent = text + " Price: " + payload.hint + ".";
+    } catch (error) { /* the price is optional */ }
+  }
+  async function applyModel() {
+    const model = currentModel();
+    if (!model) return;
+    try { localStorage.setItem("silk.imageModel", model.id); } catch (error) { /* private mode */ }
+    fillSelect($("imgRes"), model.resolutions, PREFERRED.res);
+    fillSelect($("faceAspect"), model.aspects, PREFERRED.face);
+    fillSelect($("sheetAspect"), model.aspects, PREFERRED.sheet);
+    fillSelect($("aspect"), model.aspects, PREFERRED.custom);
+    await updateHint();
+  }
+  async function loadModels(refresh) {
+    try {
+      const response = await fetch("/api/image-models" + (refresh ? "?refresh=1" : ""));
+      const payload = await response.json();
+      modelList = payload.models;
+      modelSource = payload.source;
+      const select = $("imgModel");
+      const keep = select.value;
+      select.innerHTML = "";
+      for (const model of modelList) {
+        const option = document.createElement("option");
+        option.value = model.id;
+        option.textContent = model.name + " (" + model.id + ")";
+        select.append(option);
+      }
+      let saved = "";
+      try { saved = localStorage.getItem("silk.imageModel") || ""; } catch (error) { /* private mode */ }
+      const wanted = [keep, saved, payload.default].find((id) => id && modelList.some((m) => m.id === id));
+      if (wanted) select.value = wanted;
+      await applyModel();
+    } catch (error) {
+      $("modelHint").textContent = "Could not load the image models. " + (error.message || "");
+    }
+  }
+  $("imgModel").addEventListener("change", applyModel);
+  $("imgRes").addEventListener("change", updateHint);
+  $("refreshModels").addEventListener("click", () => loadModels(true));
 
   // ---- new character
   $("drop").addEventListener("click", () => $("files").click());
@@ -940,15 +1046,15 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       const made = await post("/api/character/face", {
         session, note: $("note").value.trim(), name: $("name").value.trim(), age: $("age").value, size: $("size").value,
         height: $("height").value, shape: $("shape").value, skin: $("skin").value, eyecolor: $("eyes").value,
-        haircolor: $("haircolor").value, vibe: $("vibe").value, hair: $("hair").value.trim(),
+        haircolor: $("haircolor").value, vibe: $("vibe").value, hair: $("hair").value.trim(), ...imageOpts(),
       });
       await loadCharacters(made.id);
       setTab("existing");
       if (document.querySelector('input[name="output"]:checked').value === "sheet") {
-        await runViews(made.id, VIEWS.map((v) => v.id), $("outfit").value);
-        status.textContent = "Character saved with the full sheet. Compare her with the references before approving.";
+        const sheetCost = await runViews(made.id, VIEWS.map((v) => v.id), $("outfit").value);
+        status.textContent = "Character saved with the full sheet. Compare her with the references before approving." + money((made.cost || 0) + sheetCost);
       } else {
-        status.textContent = "Face saved. Compare it with the references before approving. Open it under Existing character to make the sheet.";
+        status.textContent = "Face saved. Compare it with the references before approving. Open it under Existing character to make the sheet." + money(made.cost);
       }
     } catch (error) {
       status.textContent = error.message || "Something went wrong.";
@@ -970,8 +1076,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     if (!item.sheet[VIEWS[0].id]) picked.add(VIEWS[0].id);
     busy(true);
     try {
-      await runViews(item.id, VIEWS.map((v) => v.id).filter((id) => picked.has(id)), $("outfit").value);
-      $("status").textContent = "Done.";
+      const spent = await runViews(item.id, VIEWS.map((v) => v.id).filter((id) => picked.has(id)), $("outfit").value);
+      $("status").textContent = "Done." + money(spent);
     } catch (error) {
       $("status").textContent = error.message || "Something went wrong.";
     } finally {
@@ -987,9 +1093,10 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     busy(true);
     $("status").textContent = "Generating the image. This can take a minute.";
     try {
-      await post("/api/character/custom", { id: item.id, prompt, aspect: $("aspect").value });
+      const result = await post("/api/character/custom", { id: item.id, prompt, aspect: $("aspect").value, model: $("imgModel").value, resolution: $("imgRes").value, refine: wantsRefine("customPrompt"), refiner: $("refiner").value });
+      showUsed("usedCustom", result);
       await loadCharacters(item.id);
-      $("status").textContent = "Saved to this character.";
+      $("status").textContent = "Saved to this character." + money((result.cost || 0) + (result.refine_cost || 0)) + refineWarning(result);
     } catch (error) {
       $("status").textContent = error.message || "Something went wrong.";
     } finally {
@@ -1067,12 +1174,13 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
         }
       }
       $("status").textContent = "Generating the edited face. This can take a few minutes.";
-      await post("/api/character/face-edit", { id: item.id, prompt, session, mode: $("editMode").value });
+      const edited = await post("/api/character/face-edit", { id: item.id, prompt, session, mode: $("editMode").value, ...imageOpts(), refine: wantsRefine("faceEdit"), refiner: $("refiner").value });
+      showUsed("usedFaceEdit", edited);
       editChosen.forEach((entry) => URL.revokeObjectURL(entry.url));
       editChosen = [];
       drawEditPreviews();
       await loadCharacters(item.id);
-      $("status").textContent = "Edited face ready below. Use it as her face, or discard it.";
+      $("status").textContent = "Edited face ready below. Use it as her face, or discard it." + money((edited.cost || 0) + (edited.refine_cost || 0)) + refineWarning(edited);
     } catch (error) {
       $("status").textContent = error.message || "Something went wrong.";
     } finally {
@@ -1080,6 +1188,76 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     }
   });
 
+  // ---- prompt refiner
+  const refined = {};
+  async function loadRefiners() {
+    try {
+      const response = await fetch("/api/prompt-refiners");
+      const payload = await response.json();
+      const select = $("refiner");
+      select.innerHTML = "";
+      const off = document.createElement("option");
+      off.value = "";
+      off.textContent = "Off (use my prompt as written)";
+      select.append(off);
+      for (const model of payload.models) {
+        const option = document.createElement("option");
+        option.value = model.id;
+        option.textContent = model.name + (model.input_per_m != null ? " ($" + model.input_per_m.toFixed(2) + " in / $" + model.output_per_m.toFixed(2) + " out per 1M tokens)" : "");
+        select.append(option);
+      }
+      let saved = null;
+      try { saved = localStorage.getItem("silk.refiner"); } catch (error) { /* private mode */ }
+      select.value = saved !== null && (saved === "" || payload.models.some((m) => m.id === saved)) ? saved : payload.default;
+    } catch (error) { /* refining stays off */ }
+  }
+  $("refiner").addEventListener("change", () => {
+    try { localStorage.setItem("silk.refiner", $("refiner").value); } catch (error) { /* private mode */ }
+  });
+  function wantsRefine(boxId) {
+    const done = refined[boxId];
+    return !!$("refiner").value && !(done && done.text === $(boxId).value.trim());
+  }
+  function showUsed(usedId, result) {
+    $(usedId).textContent = result.refined_prompt ? "Sent to the image model (rewritten by " + result.refiner + "): " + result.refined_prompt : "";
+  }
+  function refineWarning(result) {
+    return result.refine_error ? " The prompt refiner failed, so your original prompt was used: " + result.refine_error : "";
+  }
+  function wireRefine(boxId, buttonId, undoId, usedId, kind) {
+    const box = $(boxId);
+    $(buttonId).addEventListener("click", async () => {
+      const text = box.value.trim();
+      if (!text) { $("status").textContent = "Write a prompt first."; return; }
+      if (!$("refiner").value) { $("status").textContent = "Choose a prompt refiner in Image settings first."; return; }
+      busy(true);
+      $("status").textContent = "Refining your prompt...";
+      try {
+        const item = current();
+        const result = await post("/api/refine-prompt", { kind, prompt: text, id: item ? item.id : "", model: $("imgModel").value, refiner: $("refiner").value });
+        refined[boxId] = { original: text, text: result.text };
+        box.value = result.text;
+        $(undoId).hidden = false;
+        $(usedId).textContent = "Rewritten by " + result.model + ". Edit it if you like, then generate.";
+        $("status").textContent = "Prompt refined." + money(result.cost);
+      } catch (error) {
+        $("status").textContent = error.message || "Something went wrong.";
+      } finally {
+        busy(false);
+      }
+    });
+    $(undoId).addEventListener("click", () => {
+      if (refined[boxId]) box.value = refined[boxId].original;
+      delete refined[boxId];
+      $(undoId).hidden = true;
+      $(usedId).textContent = "";
+    });
+  }
+  wireRefine("faceEdit", "refineFaceEdit", "undoFaceEdit", "usedFaceEdit", "face_edit");
+  wireRefine("customPrompt", "refineCustom", "undoCustom", "usedCustom", "custom");
+
+  loadModels(false);
+  loadRefiners();
   loadCharacters();
 </script>
 </body>
@@ -1092,6 +1270,11 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 # --------------------------------------------------------------------------
 
 
+def _text(body: dict, key: str) -> str | None:
+    value = str(body.get(key) or "").strip()
+    return value or None
+
+
 class StudioHandler(FaceHandler):
     server_version = "SilkStudioCharacters"
 
@@ -1101,6 +1284,17 @@ class StudioHandler(FaceHandler):
             self._send_bytes(200, _page().encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/api/characters":
             self._send_json(200, {"characters": list_characters()})
+        elif path == "/api/image-models":
+            query = parse_qs(urlparse(self.path).query)
+            models, source = image_models(refresh=query.get("refresh") == ["1"])
+            self._send_json(200, {"models": models, "source": source, "default": IMAGE_MODEL})
+        elif path == "/api/prompt-refiners":
+            models, source = refiner_models(refresh="refresh=1" in urlparse(self.path).query)
+            self._send_json(200, {"models": models, "source": source, "default": default_refiner()})
+        elif path == "/api/image-model-price":
+            query = parse_qs(urlparse(self.path).query)
+            hint = price_hint(query.get("model", [""])[0], query.get("resolution", [""])[0])
+            self._send_json(200, {"hint": hint})
         elif path.startswith("/outputs/"):
             self._send_output(path[len("/outputs/"):])
         else:
@@ -1117,6 +1311,7 @@ class StudioHandler(FaceHandler):
             "/api/character/face-edit": self._character_face_edit,
             "/api/character/face-accept": self._character_face_accept,
             "/api/character/face-discard": self._character_face_discard,
+            "/api/refine-prompt": self._refine_prompt,
         }
         handler = routes.get(path)
         if handler is None:
@@ -1136,6 +1331,7 @@ class StudioHandler(FaceHandler):
         if not _work_lock.acquire(blocking=False):
             self._send_json(409, {"error": "Another image is being generated. Wait for it to finish."})
             return
+        pop_last_cost()
         try:
             payload = work()
         except ValueError as exc:
@@ -1146,6 +1342,7 @@ class StudioHandler(FaceHandler):
             return
         finally:
             _work_lock.release()
+        payload["cost"] = pop_last_cost()
         self._send_json(200, payload)
 
     def _character_face(self) -> None:
@@ -1168,6 +1365,8 @@ class StudioHandler(FaceHandler):
                 shape=str(body.get("shape", "straight")),
                 eye_color=str(body.get("eyecolor", "dark brown")),
                 vibe=str(body.get("vibe", "confident")),
+                image_model=_text(body, "model"), resolution=_text(body, "resolution"),
+                aspect=_text(body, "face_aspect"),
             )
             self._clear_session(session)
             return {"id": image_path.parent.name, "image": _outputs_url(image_path),
@@ -1178,7 +1377,9 @@ class StudioHandler(FaceHandler):
     def _character_view(self) -> None:
         body = self._body()
         self._guarded(lambda: {
-            "image": _outputs_url(render_view(str(body.get("id", "")), str(body.get("view", "")), str(body.get("outfit", ""))))
+            "image": _outputs_url(render_view(
+                str(body.get("id", "")), str(body.get("view", "")), str(body.get("outfit", "")),
+                model=_text(body, "model"), resolution=_text(body, "resolution"), aspect=_text(body, "sheet_aspect")))
         })
 
     def _simple(self, work) -> None:
@@ -1207,11 +1408,14 @@ class StudioHandler(FaceHandler):
                 session = _safe_session(session)
                 with _sessions_lock_ref:
                     sources = list(_sessions_ref.get(session, []))
+            info: dict = {}
             image = edit_face(str(body.get("id", "")), str(body.get("prompt", "")), sources,
-                              str(body.get("mode", "rebuild")))
+                              str(body.get("mode", "rebuild")), model=_text(body, "model"),
+                              resolution=_text(body, "resolution"), aspect=_text(body, "face_aspect"),
+                              refine=bool(body.get("refine")), refiner=_text(body, "refiner"), info=info)
             if session:
                 self._clear_session(session)
-            return {"image": _outputs_url(image)}
+            return {"image": _outputs_url(image), **info}
 
         self._guarded(work)
 
@@ -1225,9 +1429,33 @@ class StudioHandler(FaceHandler):
 
     def _character_custom(self) -> None:
         body = self._body()
-        self._guarded(lambda: {
-            "image": _outputs_url(render_custom(str(body.get("id", "")), str(body.get("prompt", "")), str(body.get("aspect", ""))))
-        })
+
+        def work() -> dict:
+            info: dict = {}
+            image = render_custom(
+                str(body.get("id", "")), str(body.get("prompt", "")), str(body.get("aspect", "")),
+                model=_text(body, "model"), resolution=_text(body, "resolution"),
+                refine=bool(body.get("refine")), refiner=_text(body, "refiner"), info=info)
+            return {"image": _outputs_url(image), **info}
+
+        self._guarded(work)
+
+    def _refine_prompt(self) -> None:
+        """Preview a rewrite without generating an image."""
+        body = self._body()
+        try:
+            kind = str(body.get("kind", ""))
+            char_id = str(body.get("id", "")).strip()
+            context = character_text(_meta(_folder(char_id))) if char_id else ""
+            result = refine_prompt(str(body.get("prompt", "")), kind, _text(body, "model") or IMAGE_MODEL, context,
+                                   _text(body, "refiner"))
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            self._send_json(500, {"error": str(exc)})
+            return
+        self._send_json(200, result)
 
 
 # the upload endpoint inherited from FaceHandler stores sessions in generate_face
