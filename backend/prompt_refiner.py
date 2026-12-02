@@ -74,27 +74,36 @@ def default_refiner() -> str:
     return DEFAULT_REFINER if any(m["id"] == DEFAULT_REFINER for m in models) else models[0]["id"]
 
 
-_RULES = """You rewrite a user's request as one prompt for the AI image model named in the message. Reply with the final prompt only: no quotes, no labels, no explanation, no markdown.
+_RULES = """You are a prompt engineer for photorealistic fashion-model photography. Rewrite the user's request as ONE prompt for the image model named in the message. Reply with the final prompt only: no quotes, no labels, no explanation, no markdown.
 
-Rules:
+How to rewrite:
 - Keep every instruction, fact and constraint the user gave. Do not invent new subjects, outfits, places or people.
-- Write natural descriptive sentences, not keyword lists. Put the most important thing first, then pose and setting, then light and camera, then style.
-- Be concrete and concise, roughly 40 to 110 words. Use a few strong, specific details rather than many weak ones.
-- Say what you want rather than what you do not want. Use at most one short "no ..." clause, and only if the user asked for something to be absent.
+- Turn vague wishes into specific visual terms. If the user asks for realism, "not AI-looking", better skin, colour or lighting, name the concrete things a real photograph shows. Pick the fitting terms from the vocabulary below and use only the few that matter.
+- If the user refers to her saved details ("saved details", "metadata", "as saved", "all her features"), or the request would clash without them, write the relevant saved details into the prompt as concrete visual terms: skin tone and undertone, eye colour, hair colour and style, apparent age, build, expression, facial structure. Describe them in words, never as field names. Where the user's request changes one of them, the request wins.
+- Write natural descriptive sentences, not a keyword dump. Order: the main request first, then face and skin, hair, pose and setting, then light, camera and colour.
+- About 80 to 150 words. Precise terms only. No filler such as "stunning", "masterpiece" or "ultra detailed".
+- State what you want. Use at most one short "no ..." clause, for example "no airbrushing or plastic skin".
 - The subject is an adult woman who works as a professional fashion model. Never make her look like a child. Never name or describe a real person: if the user names one, drop the name and keep only the general qualities they asked for.
-- Keep any realism the user asked for (real skin texture, natural light). Do not add details that contradict the request.
-- Details listed under "Already specified" are given to the image model separately. Do not repeat or change them."""
+
+Vocabulary to draw from (use what fits, do not list it all):
+- Skin: visible pores, fine vellus hair along the jaw and temples, subtle uneven pigmentation, faint redness at the nose and cheeks, soft shadow under the eyes, natural satin sheen with small specular highlights, healthy subsurface warmth, fine surface texture.
+- Colour: true-to-life colour, neutral white balance, warm golden undertone, natural variation in skin hue, gentle contrast, mild film grain, no heavy colour grade.
+- Hair: individual strands, a few fine flyaways, natural shine, soft root volume, a realistic parting.
+- Eyes: a clear catchlight, visible iris detail, defined natural lashes.
+- Camera and light: 85mm portrait lens, f/2.8, shallow depth of field, sharp focus on the eyes, a large softbox slightly above and to one side with gentle fill, natural light falloff, full-frame sensor look.
+- Expression: a relaxed, confident gaze, composed and lively, a hint of a smile at one corner of the mouth."""
 
 _KINDS = {
     "face_edit": (
-        "This is a change to an existing casting photograph of the same woman. Write clear instructions: say what changes, "
-        "then that everything else stays the same. The user may mention 'reference 1', 'reference 2' and so on. These point "
-        "to separate written feature notes, not photos. Keep those phrases exactly as the user wrote them."
+        "This is a change to an existing casting photograph of the same woman. Write clear instructions: first what changes, in "
+        "precise terms, then that everything else stays the same unless her saved details say otherwise. The user may mention "
+        "'reference 1', 'reference 2' and so on. These point to separate written feature notes, not photos. Keep those phrases "
+        "exactly as the user wrote them."
     ),
     "custom": (
         "This is a new photograph of the same woman. Her face and full-length look are supplied as reference images, so refer "
         "to her as 'the same woman'. Describe the scene: what she wears and does, where, the camera framing and the light. "
-        "Do not describe her face or hair unless the user did."
+        "Describe her face, hair or skin only if the user asked for that or referred to her saved details."
     ),
 }
 
@@ -146,13 +155,13 @@ def refine_prompt(prompt: str, kind: str, image_model: str, context: str = "", r
     system = f"{_RULES}\n\n{_family_note(image_model)}\n\n{_KINDS[kind]}"
     user = f"Image model: {image_model}\n"
     if context:
-        user += f"\nAlready specified (do not repeat or change):\n{context}\n"
+        user += f"\nSaved details of this character (use them as the rules say):\n{context}\n"
     user += f"\nUser's request:\n{prompt}"
     body: dict = {
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "temperature": 0.3,
-        "max_tokens": 700,
+        "max_tokens": 900,
         "usage": {"include": True},
     }
     if "gpt-5" in model:

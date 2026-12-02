@@ -1,0 +1,8 @@
+{"view": "01_full_front", "model": "google/gemini-3.1-flash-image-preview", "resolution": "4K", "aspect": "3:4", "cost": 0.152408, "created_at": "2026-11-25T09:43:53Z"}
+{"view": "02_full_left", "model": "google/gemini-3.1-flash-image-preview", "resolution": "4K", "aspect": "3:4", "cost": 0.1525845, "created_at": "2026-11-25T09:44:33Z"}
+{"view": "03_full_right", "model": "google/gemini-3.1-flash-image-preview", "resolution": "4K", "aspect": "3:4", "cost": 0.1522515, "created_at": "2026-11-25T09:45:07Z"}
+{"view": "04_full_back", "model": "google/gemini-3.1-flash-image-preview", "resolution": "4K", "aspect": "3:4", "cost": 0.152475, "created_at": "2026-11-25T09:45:49Z"}
+{"view": "05_head_front", "model": "google/gemini-3.1-flash-image-preview", "resolution": "4K", "aspect": "3:4", "cost": 0.1522705, "created_at": "2026-11-25T09:46:27Z"}
+{"view": "06_head_left", "model": "google/gemini-3.1-flash-image-preview", "resolution": "4K", "aspect": "3:4", "cost": 0.152455, "created_at": "2026-11-25T09:47:05Z"}
+{"view": "07_head_three_quarter", "model": "google/gemini-3.1-flash-image-preview", "resolution": "4K", "aspect": "3:4", "cost": 0.152453, "created_at": "2026-11-25T09:47:44Z"}
+{"view": "08_head_back", "model": "google/gemini-3.1-flash-image-preview", "resolution": "4K", "aspect": "3:4", "cost": 0.1524655, "created_at": "2026-11-25T09:48:18Z"}

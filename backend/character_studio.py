@@ -57,6 +57,9 @@ from generate_face import (
     VARIATIONS,
     VIBES,
     FaceHandler,
+    GenerationCancelled,
+    clear_cancel,
+    request_cancel,
     _safe_name,
     _safe_session,
     blend_traits,
@@ -241,6 +244,17 @@ def render_view(char_id: str, view_id: str, outfit: str = "", *, model: str | No
     return destination
 
 
+def refine_context(meta: dict) -> str:
+    """Everything saved about the character, written out for the prompt refiner."""
+    parts = [character_text(meta)]
+    if meta.get("vibe") in VIBES:
+        parts.append(f"Expression: {VIBES[meta['vibe']]}")
+    traits = {k: v for k, v in (meta.get("traits") or {}).items() if k in TRAIT_KEYS}
+    if traits:
+        parts.append("Facial structure: " + "; ".join(f"{k.replace('_', ' ')}: {v}" for k, v in traits.items()))
+    return ". ".join(p for p in parts if p)
+
+
 def _refine(prompt: str, kind: str, image_model: str, context: str, refiner: str | None, info: dict) -> str:
     """Rewrite the prompt for the image model. If the helper fails, the original prompt is used."""
     try:
@@ -275,7 +289,7 @@ def render_custom(char_id: str, prompt: str, aspect: str, *, model: str | None =
     body = character_text(meta)
     original = prompt
     if refine:
-        prompt = _refine(prompt, "custom", opts["model"], body, refiner, info if info is not None else {})
+        prompt = _refine(prompt, "custom", opts["model"], refine_context(meta), refiner, info if info is not None else {})
     text = f"""
 Photograph the same adult woman shown in the attached images. Keep her exact face, skin tone, hair and body proportions. Do not invent a different person.
 
@@ -427,7 +441,7 @@ def edit_face(char_id: str, prompt: str, sources: list[Path] | None = None, mode
     details = _resolved_details(meta)
     original = prompt
     if refine:
-        prompt = _refine(prompt, "face_edit", opts["model"], character_text(meta), refiner, info if info is not None else {})
+        prompt = _refine(prompt, "face_edit", opts["model"], refine_context(meta), refiner, info if info is not None else {})
     cache = folder / ".cache"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     rng = random.SystemRandom()
@@ -643,6 +657,11 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     .panel { background: #fff; border: 1px solid #e6e3de; border-radius: 12px; padding: 2px 16px 14px; margin-bottom: 20px; }
     .hint { font-size: 0.85rem; color: #6b6762; margin: 10px 0 4px; }
     .linkbtn { border: 0; background: none; padding: 0; font: inherit; font-size: 0.85rem; color: #1a1a1a; text-decoration: underline; cursor: pointer; }
+    .run { margin-top: 14px; }
+    .runbar { display: flex; align-items: center; gap: 12px; min-height: 1.6em; }
+    .runstatus { color: #6b3a2a; flex: 1; line-height: 1.4; }
+    .stopbtn { border: 1px solid #b3402a; color: #b3402a; background: #fff; border-radius: 999px; padding: 6px 18px; font: inherit; cursor: pointer; }
+    .ph { aspect-ratio: 3 / 4; display: flex; align-items: center; justify-content: center; background: #efede9; border-radius: 8px; color: #6b6762; font-size: 0.82rem; text-align: center; padding: 8px; }
     .acts2 { margin-top: 10px; }
     .ghost { border: 1px solid #d6d3ce; background: #fff; border-radius: 8px; padding: 6px 12px; font: inherit; font-size: 0.85rem; cursor: pointer; margin-right: 8px; }
     .ghost:disabled { opacity: 0.45; cursor: default; }
@@ -702,6 +721,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <label for="outfit">Base outfit for the sheet (fitted wear shows body type and size; to change an existing sheet, regenerate the front view first, then the others)</label>
       <input id="outfit" type="text" value="__OUTFIT__">
       <button class="primary" id="goNew" type="submit">Create character</button>
+      <div class="run"><div class="runbar"><span class="runstatus" id="statusNew"></span><button type="button" class="stopbtn" id="stopNew" hidden>Stop</button></div><div class="grid" id="outNew"></div></div>
     </form>
   </section>
 
@@ -726,6 +746,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <label for="e_hair">Hairstyle</label>
     <input id="e_hair" type="text">
     <button class="primary" id="goMeta" type="button">Save details</button>
+    <p class="runstatus" id="statusMeta" style="margin-top:10px"></p>
 
     <h2>Edit her face with a prompt</h2>
     <p class="lead" style="margin-bottom:0">Describe what to change. The edit uses her latest saved details above (skin, eye color, hair, age, size). You get a candidate to review. Her face changes only if you choose "Use as face", and the old one is kept.</p>
@@ -744,11 +765,13 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <div class="acts2"><button type="button" class="ghost" id="refineFaceEdit">Refine with AI</button><button type="button" class="ghost" id="undoFaceEdit" hidden>Undo</button></div>
     <p class="hint" id="usedFaceEdit"></p>
     <button class="primary" id="goFaceEdit" type="button">Generate edited face</button>
+    <div class="run"><div class="runbar"><span class="runstatus" id="statusEdit"></span><button type="button" class="stopbtn" id="stopEdit" hidden>Stop</button></div><div class="grid" id="outEdit"></div></div>
 
     <h2>Character sheet</h2>
     <div class="views" id="viewChecks"></div>
     <button type="button" id="tickAll" style="margin-top:8px;border:1px solid #d6d3ce;background:#fff;border-radius:8px;padding:6px 12px;font:inherit;cursor:pointer">Tick all views (regenerate with the latest details)</button>
     <button class="primary" id="goViews" type="button">Generate selected views</button>
+    <div class="run"><div class="runbar"><span class="runstatus" id="statusSheet"></span><button type="button" class="stopbtn" id="stopSheet" hidden>Stop</button></div><div class="grid" id="outSheet"></div></div>
 
     <h2>New image from a prompt</h2>
     <textarea id="customPrompt" placeholder="e.g. Full-length photo walking toward the camera in an emerald silk kurta, soft window light"></textarea>
@@ -758,9 +781,10 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <div><label for="aspect">Custom image aspect ratio</label><select id="aspect"></select></div>
     </div>
     <button class="primary" id="goCustom" type="button">Generate image</button>
+    <div class="run"><div class="runbar"><span class="runstatus" id="statusCustom"></span><button type="button" class="stopbtn" id="stopCustom" hidden>Stop</button></div><div class="grid" id="outCustom"></div></div>
   </section>
 
-  <p class="status" id="status"></p>
+  <h2>All images for this character</h2>
   <div class="grid" id="gallery"></div>
 </main>
 <script>
@@ -782,7 +806,11 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   async function post(path, body) {
     const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || "Request failed.");
+    if (!response.ok) {
+      const failure = new Error(payload.error || "Request failed.");
+      failure.stopped = !!payload.stopped;
+      throw failure;
+    }
     return payload;
   }
 
@@ -900,14 +928,15 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     item.extras.forEach((src, index) => add(src, "Custom image " + (item.extras.length - index)));
   }
 
-  async function faceChoice(path, id, file, message) {
+  async function faceChoice(path, id, file, message, onDone) {
     busy(true);
     try {
       await post(path, { id, file });
       await loadCharacters(id);
-      $("status").textContent = message;
+      if (onDone) onDone();
+      setStatus("edit", message);
     } catch (error) {
-      $("status").textContent = error.message || "Something went wrong.";
+      setStatus("edit", error.message || "Something went wrong.");
     } finally {
       busy(false);
     }
@@ -915,19 +944,113 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   function busy(on) { for (const id of ["goNew", "goViews", "goCustom", "goMeta", "goFaceEdit", "refineFaceEdit", "refineCustom"]) $(id).disabled = on; }
 
-  async function runViews(id, ids, outfit) {
-    let total = 0;
-    for (const viewId of ids) {
-      const label = VIEWS.find((v) => v.id === viewId).label;
-      $("status").textContent = "Generating: " + label + ". This can take a minute.";
-      const result = await post("/api/character/view", { id, view: viewId, outfit, ...imageOpts() });
-      total += result.cost || 0;
-      await loadCharacters(id);
-    }
-    return total;
+  // ---- inline results, progress and Stop
+  const SECTIONS = {
+    new: { status: "statusNew", out: "outNew", stop: "stopNew" },
+    sheet: { status: "statusSheet", out: "outSheet", stop: "stopSheet" },
+    edit: { status: "statusEdit", out: "outEdit", stop: "stopEdit" },
+    custom: { status: "statusCustom", out: "outCustom", stop: "stopCustom" },
+    meta: { status: "statusMeta", out: null, stop: null },
+  };
+  const runs = {};
+  function setStatus(section, text) { $(SECTIONS[section].status).textContent = text; }
+  function startRun(section) {
+    const run = { stopped: false };
+    runs[section] = run;
+    const config = SECTIONS[section];
+    if (config.stop) $(config.stop).hidden = false;
+    if (config.out) $(config.out).innerHTML = "";
+    return run;
+  }
+  function endRun(section) { if (SECTIONS[section].stop) $(SECTIONS[section].stop).hidden = true; }
+  async function stopRun(section) {
+    const run = runs[section];
+    if (!run) return;
+    run.stopped = true;
+    setStatus(section, "Stopping. The image in progress is abandoned and nothing more is started.");
+    try { await fetch("/api/stop", { method: "POST" }); } catch (error) { /* the page still stops its own queue */ }
+  }
+  for (const [section, config] of Object.entries(SECTIONS)) {
+    if (config.stop) $(config.stop).addEventListener("click", () => stopRun(section));
+  }
+  function makeCard(outId, caption) {
+    const figure = document.createElement("figure");
+    const holder = document.createElement("div");
+    holder.className = "ph";
+    const cap = document.createElement("figcaption");
+    cap.textContent = caption;
+    figure.append(holder, cap);
+    $(outId).append(figure);
+    let node = holder;
+    const card = {
+      figure,
+      setText(text) {
+        figure.querySelectorAll(".acts").forEach((row) => row.remove());
+        if (node.tagName === "IMG") {
+          const box = document.createElement("div");
+          box.className = "ph";
+          node.replaceWith(box);
+          node = box;
+        }
+        node.textContent = text;
+      },
+      setImage(src, text, actions) {
+        const img = document.createElement("img");
+        img.src = src;
+        img.alt = text || caption;
+        node.replaceWith(img);
+        node = img;
+        if (text) cap.textContent = text;
+        if (actions) {
+          const row = document.createElement("div");
+          row.className = "acts";
+          for (const [label, handler] of actions) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = label;
+            button.addEventListener("click", handler);
+            row.append(button);
+          }
+          figure.append(row);
+        }
+      },
+      remove() { figure.remove(); },
+    };
+    return card;
   }
 
-  // ---- image model, resolution and aspect ratio
+  async function runViews(id, ids, outfit, section, existingRun) {
+    const run = existingRun || startRun(section);
+    const out = SECTIONS[section].out;
+    const cards = {};
+    for (const viewId of ids) {
+      const label = VIEWS.find((v) => v.id === viewId).label;
+      cards[viewId] = makeCard(out, label);
+      cards[viewId].setText("Waiting");
+    }
+    let total = 0;
+    let made = 0;
+    for (const viewId of ids) {
+      if (run.stopped) { cards[viewId].setText("Not generated (stopped)"); continue; }
+      const label = VIEWS.find((v) => v.id === viewId).label;
+      cards[viewId].setText("Generating...");
+      setStatus(section, "Generating " + label + " (" + (made + 1) + " of " + ids.length + "). Stop ends the remaining views.");
+      try {
+        const result = await post("/api/character/view", { id, view: viewId, outfit, ...imageOpts() });
+        total += result.cost || 0;
+        made += 1;
+        cards[viewId].setImage(result.image + "?t=" + Date.now(), label);
+        await loadCharacters(id);
+      } catch (error) {
+        if (error.stopped || run.stopped) { run.stopped = true; cards[viewId].setText("Stopped"); continue; }
+        cards[viewId].setText("Failed");
+        throw error;
+      }
+    }
+    return { total, made, stopped: run.stopped };
+  }
+
+    // ---- image model, resolution and aspect ratio
   let modelList = [];
   let modelSource = "";
   const PREFERRED = { res: "4K", face: "5:4", sheet: "3:4", custom: "3:4" };
@@ -1031,34 +1154,39 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   $("newForm").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const status = $("status");
-    if (chosen.length < 3) { status.textContent = "Add at least three photos, ideally of different women."; return; }
+    if (chosen.length < 3) { setStatus("new", "Add at least three photos, ideally of different women."); return; }
     busy(true);
+    const run = startRun("new");
+    const faceCard = makeCard("outNew", "Face");
+    faceCard.setText("Creating...");
     try {
       const session = crypto.randomUUID();
-      status.textContent = "Uploading photos...";
+      setStatus("new", "Uploading photos...");
       for (const item of chosen) {
         const response = await fetch("/api/upload", { method: "POST", headers: { "X-Session": session, "X-Filename": encodeURIComponent(item.file.name) }, body: item.file });
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.error || "Upload failed.");
+        if (run.stopped) { faceCard.setText("Stopped"); setStatus("new", "Stopped before the face was made."); return; }
       }
-      status.textContent = "Creating the face. This can take a few minutes.";
+      setStatus("new", "Creating the face. This can take a few minutes. Stop cancels it.");
       const made = await post("/api/character/face", {
         session, note: $("note").value.trim(), name: $("name").value.trim(), age: $("age").value, size: $("size").value,
         height: $("height").value, shape: $("shape").value, skin: $("skin").value, eyecolor: $("eyes").value,
         haircolor: $("haircolor").value, vibe: $("vibe").value, hair: $("hair").value.trim(), ...imageOpts(),
       });
+      faceCard.setImage(made.image + "?t=" + Date.now(), "Face");
       await loadCharacters(made.id);
-      setTab("existing");
       if (document.querySelector('input[name="output"]:checked').value === "sheet") {
-        const sheetCost = await runViews(made.id, VIEWS.map((v) => v.id), $("outfit").value);
-        status.textContent = "Character saved with the full sheet. Compare her with the references before approving." + money((made.cost || 0) + sheetCost);
+        const outcome = await runViews(made.id, VIEWS.map((v) => v.id), $("outfit").value, "new", run);
+        setStatus("new", (outcome.stopped ? "Stopped. The face and " + outcome.made + " sheet view(s) are saved." : "Character saved with the full sheet. Compare her with the references before approving.") + money((made.cost || 0) + outcome.total));
       } else {
-        status.textContent = "Face saved. Compare it with the references before approving. Open it under Existing character to make the sheet." + money(made.cost);
+        setStatus("new", "Face saved. Compare it with the references before approving. Open it under Existing character to make the sheet." + money(made.cost));
       }
     } catch (error) {
-      status.textContent = error.message || "Something went wrong.";
+      if (error.stopped || run.stopped) { faceCard.setText("Stopped"); setStatus("new", "Stopped. Nothing was saved for a face that was not finished."); }
+      else { faceCard.setText("Failed"); setStatus("new", error.message || "Something went wrong."); }
     } finally {
+      endRun("new");
       busy(false);
     }
   });
@@ -1070,43 +1198,50 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   $("goViews").addEventListener("click", async () => {
     const item = current();
-    if (!item) { $("status").textContent = "Choose a character first."; return; }
+    if (!item) { setStatus("sheet", "Choose a character first."); return; }
     const picked = new Set(Array.from(document.querySelectorAll("#viewChecks input:checked")).map((i) => i.value));
-    if (!picked.size) { $("status").textContent = "Tick at least one view."; return; }
+    if (!picked.size) { setStatus("sheet", "Tick at least one view."); return; }
     if (!item.sheet[VIEWS[0].id]) picked.add(VIEWS[0].id);
     busy(true);
     try {
-      const spent = await runViews(item.id, VIEWS.map((v) => v.id).filter((id) => picked.has(id)), $("outfit").value);
-      $("status").textContent = "Done." + money(spent);
+      const outcome = await runViews(item.id, VIEWS.map((v) => v.id).filter((id) => picked.has(id)), $("outfit").value, "sheet");
+      setStatus("sheet", (outcome.stopped ? "Stopped. " + outcome.made + " view(s) saved." : "Done.") + money(outcome.total));
     } catch (error) {
-      $("status").textContent = error.message || "Something went wrong.";
+      setStatus("sheet", error.message || "Something went wrong.");
     } finally {
+      endRun("sheet");
       busy(false);
     }
   });
 
   $("goCustom").addEventListener("click", async () => {
     const item = current();
-    if (!item) { $("status").textContent = "Choose a character first."; return; }
+    if (!item) { setStatus("custom", "Choose a character first."); return; }
     const prompt = $("customPrompt").value.trim();
-    if (!prompt) { $("status").textContent = "Describe the image you want."; return; }
+    if (!prompt) { setStatus("custom", "Describe the image you want."); return; }
     busy(true);
-    $("status").textContent = "Generating the image. This can take a minute.";
+    const run = startRun("custom");
+    const card = makeCard("outCustom", "New image");
+    card.setText("Generating...");
+    setStatus("custom", "Generating the image. This can take a minute. Stop cancels it.");
     try {
       const result = await post("/api/character/custom", { id: item.id, prompt, aspect: $("aspect").value, model: $("imgModel").value, resolution: $("imgRes").value, refine: wantsRefine("customPrompt"), refiner: $("refiner").value });
       showUsed("usedCustom", result);
+      card.setImage(result.image + "?t=" + Date.now(), "New image");
       await loadCharacters(item.id);
-      $("status").textContent = "Saved to this character." + money((result.cost || 0) + (result.refine_cost || 0)) + refineWarning(result);
+      setStatus("custom", "Saved to this character." + money((result.cost || 0) + (result.refine_cost || 0)) + refineWarning(result));
     } catch (error) {
-      $("status").textContent = error.message || "Something went wrong.";
+      if (error.stopped || run.stopped) { card.setText("Stopped"); setStatus("custom", "Stopped. Nothing was saved."); }
+      else { card.setText("Failed"); setStatus("custom", error.message || "Something went wrong."); }
     } finally {
+      endRun("custom");
       busy(false);
     }
   });
 
   $("goMeta").addEventListener("click", async () => {
     const item = current();
-    if (!item) { $("status").textContent = "Choose a character first."; return; }
+    if (!item) { setStatus("meta", "Choose a character first."); return; }
     busy(true);
     try {
       await post("/api/character/meta", {
@@ -1116,9 +1251,9 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       });
       filledFor = null;
       await loadCharacters(item.id);
-      $("status").textContent = "Details saved. Images are unchanged.";
+      setStatus("meta", "Details saved. Images are unchanged.");
     } catch (error) {
-      $("status").textContent = error.message || "Something went wrong.";
+      setStatus("meta", error.message || "Something went wrong.");
     } finally {
       busy(false);
     }
@@ -1154,36 +1289,49 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   $("goFaceEdit").addEventListener("click", async () => {
     const item = current();
-    if (!item) { $("status").textContent = "Choose a character first."; return; }
+    if (!item) { setStatus("edit", "Choose a character first."); return; }
     const prompt = $("faceEdit").value.trim();
-    if (!prompt) { $("status").textContent = "Describe what to change about her face."; return; }
+    if (!prompt) { setStatus("edit", "Describe what to change about her face."); return; }
     if (editChosen.length && editChosen.length < 3) {
-      $("status").textContent = "Add 3 to 6 reference photos, or remove them all.";
+      setStatus("edit", "Add 3 to 6 reference photos, or remove them all.");
       return;
     }
     busy(true);
+    const run = startRun("edit");
+    const card = makeCard("outEdit", "Edited face");
+    card.setText("Waiting");
     try {
       let session = "";
       if (editChosen.length) {
         session = crypto.randomUUID();
-        $("status").textContent = "Uploading reference photos...";
+        setStatus("edit", "Uploading reference photos...");
         for (const entry of editChosen) {
           const response = await fetch("/api/upload", { method: "POST", headers: { "X-Session": session, "X-Filename": encodeURIComponent(entry.file.name) }, body: entry.file });
           const payload = await response.json();
           if (!response.ok) throw new Error(payload.error || "Upload failed.");
         }
       }
-      $("status").textContent = "Generating the edited face. This can take a few minutes.";
+      if (run.stopped) { card.setText("Stopped"); setStatus("edit", "Stopped."); return; }
+      card.setText("Generating...");
+      setStatus("edit", "Generating the edited face. This can take a few minutes. Stop cancels it.");
       const edited = await post("/api/character/face-edit", { id: item.id, prompt, session, mode: $("editMode").value, ...imageOpts(), refine: wantsRefine("faceEdit"), refiner: $("refiner").value });
       showUsed("usedFaceEdit", edited);
       editChosen.forEach((entry) => URL.revokeObjectURL(entry.url));
       editChosen = [];
       drawEditPreviews();
+      const file = edited.image.split("/").pop();
+      card.setImage(edited.image + "?t=" + Date.now(), "Edited face (not saved yet)", [
+        ["Use as face", () => faceChoice("/api/character/face-accept", item.id, file,
+          "Face replaced. Views made earlier still show the old face: tick them and regenerate to match.", () => card.setText("Used as her face"))],
+        ["Discard", () => faceChoice("/api/character/face-discard", item.id, file, "Edited face discarded.", () => card.remove())],
+      ]);
       await loadCharacters(item.id);
-      $("status").textContent = "Edited face ready below. Use it as her face, or discard it." + money((edited.cost || 0) + (edited.refine_cost || 0)) + refineWarning(edited);
+      setStatus("edit", "Edited face ready. Use it as her face, or discard it." + money((edited.cost || 0) + (edited.refine_cost || 0)) + refineWarning(edited));
     } catch (error) {
-      $("status").textContent = error.message || "Something went wrong.";
+      if (error.stopped || run.stopped) { card.setText("Stopped"); setStatus("edit", "Stopped. Nothing was saved."); }
+      else { card.setText("Failed"); setStatus("edit", error.message || "Something went wrong."); }
     } finally {
+      endRun("edit");
       busy(false);
     }
   });
@@ -1228,10 +1376,10 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     const box = $(boxId);
     $(buttonId).addEventListener("click", async () => {
       const text = box.value.trim();
-      if (!text) { $("status").textContent = "Write a prompt first."; return; }
-      if (!$("refiner").value) { $("status").textContent = "Choose a prompt refiner in Image settings first."; return; }
+      if (!text) { setStatus(kind === "face_edit" ? "edit" : "custom", "Write a prompt first."); return; }
+      if (!$("refiner").value) { setStatus(kind === "face_edit" ? "edit" : "custom", "Choose a prompt refiner in Image settings first."); return; }
       busy(true);
-      $("status").textContent = "Refining your prompt...";
+      setStatus(kind === "face_edit" ? "edit" : "custom", "Refining your prompt...");
       try {
         const item = current();
         const result = await post("/api/refine-prompt", { kind, prompt: text, id: item ? item.id : "", model: $("imgModel").value, refiner: $("refiner").value });
@@ -1239,9 +1387,9 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
         box.value = result.text;
         $(undoId).hidden = false;
         $(usedId).textContent = "Rewritten by " + result.model + ". Edit it if you like, then generate.";
-        $("status").textContent = "Prompt refined." + money(result.cost);
+        setStatus(kind === "face_edit" ? "edit" : "custom", "Prompt refined." + money(result.cost));
       } catch (error) {
-        $("status").textContent = error.message || "Something went wrong.";
+        setStatus(kind === "face_edit" ? "edit" : "custom", error.message || "Something went wrong.");
       } finally {
         busy(false);
       }
@@ -1312,6 +1460,7 @@ class StudioHandler(FaceHandler):
             "/api/character/face-accept": self._character_face_accept,
             "/api/character/face-discard": self._character_face_discard,
             "/api/refine-prompt": self._refine_prompt,
+            "/api/stop": self._stop,
         }
         handler = routes.get(path)
         if handler is None:
@@ -1332,8 +1481,12 @@ class StudioHandler(FaceHandler):
             self._send_json(409, {"error": "Another image is being generated. Wait for it to finish."})
             return
         pop_last_cost()
+        clear_cancel()
         try:
             payload = work()
+        except GenerationCancelled:
+            self._send_json(409, {"error": "Stopped.", "stopped": True})
+            return
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
             return
@@ -1440,13 +1593,17 @@ class StudioHandler(FaceHandler):
 
         self._guarded(work)
 
+    def _stop(self) -> None:
+        request_cancel()
+        self._send_json(200, {"ok": True})
+
     def _refine_prompt(self) -> None:
         """Preview a rewrite without generating an image."""
         body = self._body()
         try:
             kind = str(body.get("kind", ""))
             char_id = str(body.get("id", "")).strip()
-            context = character_text(_meta(_folder(char_id))) if char_id else ""
+            context = refine_context(_meta(_folder(char_id))) if char_id else ""
             result = refine_prompt(str(body.get("prompt", "")), kind, _text(body, "model") or IMAGE_MODEL, context,
                                    _text(body, "refiner"))
         except ValueError as exc:

@@ -341,6 +341,53 @@ def color_swatches(sources: list[Path], folder: Path) -> list[Path]:
     return paths
 
 
+class GenerationCancelled(Exception):
+    """Raised when the Stop button is pressed during an image request."""
+
+
+cancel_event = threading.Event()
+
+
+def request_cancel() -> None:
+    cancel_event.set()
+
+
+def clear_cancel() -> None:
+    cancel_event.clear()
+
+
+def check_cancel() -> None:
+    if cancel_event.is_set():
+        raise GenerationCancelled("Stopped.")
+
+
+def _post_cancellable(url: str, headers: dict, body: dict, timeout: int):
+    """requests.post that gives up waiting as soon as Stop is pressed. The provider may still finish and bill it."""
+    box: dict = {}
+
+    def run() -> None:
+        try:
+            box["response"] = requests.post(url, headers=headers, json=body, timeout=timeout)
+        except Exception as exc:  # re-raised below in the caller's thread
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        worker.join(0.25)
+        check_cancel()
+    if "error" in box:
+        raise box["error"]
+    return box["response"]
+
+
+def _sleep_cancellable(seconds: float) -> None:
+    end = time.time() + seconds
+    while time.time() < end:
+        check_cancel()
+        time.sleep(0.2)
+
+
 _catalog_cache: dict = {"at": 0.0, "models": [], "source": ""}
 _price_cache: dict = {}
 _last_cost: dict = {"usd": None}
@@ -491,16 +538,17 @@ def generate_image_bytes(prompt: str, aspect_ratio: str | None = ASPECT_RATIO,
         body["input_references"] = references[: (info or {}).get("max_refs") or 14]
     last = ""
     for attempt in range(1, 5):
+        check_cancel()
         try:
-            response = requests.post(
+            response = _post_cancellable(
                 IMAGES_URL,
-                headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"},
-                json=body,
-                timeout=900,
+                {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"},
+                body,
+                900,
             )
         except requests.RequestException as exc:
             last = f"Network error: {exc}"
-            time.sleep(4 * attempt)
+            _sleep_cancellable(4 * attempt)
             continue
         if response.ok:
             try:
@@ -523,7 +571,7 @@ def generate_image_bytes(prompt: str, aspect_ratio: str | None = ASPECT_RATIO,
                 last += "\nThe request was too large: use fewer or smaller reference images."
             if response.status_code in (400, 401, 402, 403, 404, 413):  # retrying cannot fix these
                 break
-        time.sleep(4 * attempt)
+        _sleep_cancellable(4 * attempt)
     raise RuntimeError(last)
 
 
@@ -635,7 +683,12 @@ def create_face(sources: list[Path], note: str, age_range: str, hair_color: str,
                          eye_color=eye_color, vibe=vibe, body=body)
     image_path = folder / "face.png"
     print("Generating a new face.", flush=True)
-    generate(prompt, image_path, model=opts["model"], resolution=opts["resolution"], aspect=opts["aspect"])
+    check_cancel()
+    try:
+        generate(prompt, image_path, model=opts["model"], resolution=opts["resolution"], aspect=opts["aspect"])
+    except GenerationCancelled:
+        shutil.rmtree(folder, ignore_errors=True)  # a stopped face leaves nothing behind
+        raise
 
     meta = {
         "face_id": face_id, "age_range": age_range, "size": size, "skin": skin,
